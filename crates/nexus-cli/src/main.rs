@@ -425,7 +425,17 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize session database in the workspace root (.nexus/sessions.db)
     let nexus_dir = workspace_dir.join(".nexus");
-    std::fs::create_dir_all(&nexus_dir)?;
+    if let Err(err) = std::fs::create_dir_all(&nexus_dir) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!(
+                "\x1b[1;31m[Workspace Error]\x1b[0m Permission denied accessing `{}`.\n  \
+                 Hint: Ensure the directory exists and your user owns it (e.g. pass `-w ~` for your home directory).",
+                nexus_dir.display()
+            );
+            std::process::exit(1);
+        }
+        return Err(err.into());
+    }
     let session_store = SessionStore::new(nexus_dir.join("sessions.db"))?;
 
     // Initialize cross-session distilled memory store
@@ -464,14 +474,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Determine session ID (via -r <hash>, -c latest, or new session)
+    let mut resumed_from_history = false;
     let mut session = if let Some(ref id) = cli.resume {
         match session_store.load_session(id) {
             Ok(s) => {
                 println!("\x1b[1;32m[Session]\x1b[0m Resumed session: #{} ('{}')", s.id, s.title);
+                resumed_from_history = true;
                 s
             }
             Err(e) => {
-                eprintln!("\x1b[1;31m[Session]\x1b[0m Could not resume session '{}': {}. Starting new session.", id, e);
+                eprintln!(
+                    "\x1b[1;31m[Session]\x1b[0m Could not resume session '{}': {}.\n  \
+                     Tip: Run `/sessions` inside Nexus to see hashes stored in `{}`. Starting new session.",
+                    id,
+                    e,
+                    workspace_dir.display()
+                );
                 session_store.create_session("Nexus CLI Session")?
             }
         }
@@ -479,6 +497,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         match session_store.load_latest_session() {
             Ok(s) => {
                 println!("\x1b[1;32m[Session]\x1b[0m Continued latest session: #{} ('{}')", s.id, s.title);
+                resumed_from_history = true;
                 s
             }
             Err(_) => session_store.create_session("Nexus CLI Session")?,
@@ -552,6 +571,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         plugins.len(),
         &theme,
     );
+
+    if resumed_from_history {
+        TuiRenderer::render_session_replay(&session, 8, &theme);
+    }
 
     let gemini_env_key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty());
     let final_key = if let Some(gk) = gemini_env_key {
@@ -1123,6 +1146,7 @@ Your workspace is at: {}.
                         "{}✓ Switched active session to #{} ('{}' with {} turns){}",
                         theme.success, session.id, session.title, session.messages.len(), theme.reset
                     );
+                    TuiRenderer::render_session_replay(&session, 8, &theme);
                 }
                 Err(err) => {
                     eprintln!("{}Failed to load session '{}': {}{}", theme.error, target_hash, err, theme.reset);
@@ -1361,7 +1385,21 @@ Your workspace is at: {}.
                     _ => "Perform pre-landing verification: check git status, test coverage, clippy warnings, and docs/changelog.".to_string(),
                 }
             }
-            "/continue" | "/resume" => {
+            "/resume" => {
+                if let Some(interrupted) = pending_interrupted_output.take() {
+                    println!("{}╭─ ⟡ Resuming Interrupted Turn ─────────────────────────{}", theme.border, theme.reset);
+                    println!("{}│{} Restoring interrupted state with continuation fence...", theme.border, theme.reset);
+                    println!("{}╰──────────────────────────────────────────────────────────{}", theme.border, theme.reset);
+                    InterruptedOutputManager::wrap_interrupted_output(&interrupted)
+                } else {
+                    println!(
+                        "{}Usage:{} {}/resume <hash>{} (or run {}/sessions{} to list recent session hashes)",
+                        theme.text_dim, theme.reset, theme.brand_primary, theme.reset, theme.brand_primary, theme.reset
+                    );
+                    continue;
+                }
+            }
+            "/continue" => {
                 if let Some(interrupted) = pending_interrupted_output.take() {
                     println!("{}╭─ ⟡ Resuming Interrupted Turn ─────────────────────────{}", theme.border, theme.reset);
                     println!("{}│{} Restoring interrupted state with continuation fence...", theme.border, theme.reset);
@@ -1463,6 +1501,11 @@ Your workspace is at: {}.
         };
         session.messages.push(user_msg.clone());
         let _ = session_store.save_message(&session.id, &user_msg);
+        if session.title == "Nexus CLI Session" && !user_msg.content.trim().is_empty() {
+            let derived = SessionStore::derive_title_from_prompt(&user_msg.content);
+            session.title = derived.clone();
+            let _ = session_store.update_title(&session.id, &derived);
+        }
         let _ = memory_store.index_turn(&session.id, "user", &user_msg.content, user_msg.timestamp);
 
         // Turn loop: stream model response, execute tools, repeat until model finishes

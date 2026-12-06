@@ -123,6 +123,36 @@ impl SessionStore {
         Ok(session)
     }
 
+    /// Derives a concise, human-readable session title from the first user prompt.
+    pub fn derive_title_from_prompt(prompt: &str) -> String {
+        let first_line = prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("Nexus CLI Session");
+        let normalized: String = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let max_chars = 56;
+        if normalized.chars().count() > max_chars {
+            let truncated: String = normalized.chars().take(max_chars - 3).collect();
+            format!("{}...", truncated.trim_end())
+        } else if normalized.is_empty() {
+            "Nexus CLI Session".to_string()
+        } else {
+            normalized
+        }
+    }
+
+    /// Updates a session's title in SQLite and refreshes `manifest.tsv`.
+    pub fn update_title(&self, session_id: &str, new_title: &str) -> Result<(), SessionError> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            params![new_title, session_id],
+        )?;
+        let _ = self.export_manifest();
+        Ok(())
+    }
+
     fn append_transcript_jsonl(&self, session_id: &str, msg: &Message) {
         if let Some(parent) = self.db_path.parent() {
             let sessions_dir = parent.join("sessions");
@@ -340,8 +370,12 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Loads session with prefix matching (e.g. "8f2" matches "8f2a1b3") or full hash match.
+    /// Loads session with prefix matching (e.g. "8f2" or "#8f2" matches "8f2a1b3") or full hash match.
     pub fn load_session(&self, session_id: &str) -> Result<Session, SessionError> {
+        let clean_id = session_id.trim().trim_start_matches('#');
+        if clean_id.is_empty() {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
         let conn = self.connect()?;
 
         let mut stmt = conn.prepare(
@@ -349,7 +383,7 @@ impl SessionStore {
              WHERE id = ?1 OR id LIKE (?1 || '%') 
              ORDER BY updated_at DESC LIMIT 1",
         )?;
-        let session_data = stmt.query_row(params![session_id], |row| {
+        let session_data = stmt.query_row(params![clean_id], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -415,16 +449,30 @@ impl SessionStore {
         })
     }
 
-    /// Loads the most recently updated session.
+    /// Loads the most recently updated non-empty session (falling back to latest if all are empty).
     pub fn load_latest_session(&self) -> Result<Session, SessionError> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare("SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 1")?;
-        let latest_id: String = stmt.query_row([], |row| row.get(0)).map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => {
-                SessionError::NotFound("No sessions found".to_string())
+        let mut non_empty_stmt = conn.prepare(
+            "SELECT s.id FROM sessions s
+             INNER JOIN messages m ON m.session_id = s.id
+             GROUP BY s.id
+             ORDER BY s.updated_at DESC
+             LIMIT 1",
+        )?;
+        let latest_id: String = match non_empty_stmt.query_row([], |row| row.get(0)) {
+            Ok(id) => id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                let mut stmt =
+                    conn.prepare("SELECT id FROM sessions ORDER BY updated_at DESC LIMIT 1")?;
+                stmt.query_row([], |row| row.get(0)).map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        SessionError::NotFound("No sessions found".to_string())
+                    }
+                    other => SessionError::Db(other),
+                })?
             }
-            other => SessionError::Db(other),
-        })?;
+            Err(other) => return Err(SessionError::Db(other)),
+        };
         self.load_session(&latest_id)
     }
 
@@ -650,6 +698,46 @@ mod tests {
         let manifest_content = std::fs::read_to_string(manifest_path).unwrap();
         assert!(manifest_content.contains(&session.id));
         assert!(manifest_content.contains("Documentation Website Build"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_resume_strips_hash_skips_empty_and_updates_title() {
+        let temp_dir = env::temp_dir().join(format!("nexus_test_resume_ux_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("sessions.db");
+        let store = SessionStore::new(&db_path).unwrap();
+
+        // Create an older session with actual messages
+        let active = store.create_session("Nexus CLI Session").unwrap();
+        let user_msg = Message {
+            role: "user".to_string(),
+            content: "Build   an interactive\nresume replay UI".to_string(),
+            tool_calls: None,
+            tool_results: None,
+            timestamp: Utc::now(),
+        };
+        store.save_message(&active.id, &user_msg).unwrap();
+
+        let title = SessionStore::derive_title_from_prompt(&user_msg.content);
+        assert_eq!(title, "Build an interactive");
+        store.update_title(&active.id, &title).unwrap();
+
+        // Create a newer empty 0-turn session (e.g. user opened & exited)
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _empty = store.create_session("Nexus CLI Session").unwrap();
+
+        // load_latest_session should skip the empty session and return `active`
+        let latest = store.load_latest_session().unwrap();
+        assert_eq!(latest.id, active.id);
+        assert_eq!(latest.title, "Build an interactive");
+
+        // load_session should accept a leading '#'
+        let hash_prefixed = format!("#{}", &active.id[..5]);
+        let loaded = store.load_session(&hash_prefixed).unwrap();
+        assert_eq!(loaded.id, active.id);
+        assert_eq!(loaded.messages.len(), 1);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

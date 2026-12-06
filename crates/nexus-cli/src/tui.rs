@@ -1038,4 +1038,104 @@ impl TuiRenderer {
             theme.border, theme.reset
         );
     }
+
+    /// Render a clean transcript replay of the last N conversational turns when resuming a session
+    pub fn render_session_replay(
+        session: &nexus_core::session::Session,
+        max_messages: usize,
+        theme: &ThemePalette,
+    ) {
+        let conv_msgs: Vec<&nexus_core::session::Message> = session
+            .messages
+            .iter()
+            .filter(|m| {
+                m.tool_results.is_none()
+                    && !m.content.trim().is_empty()
+                    && (m.role == "user" || m.role == "assistant")
+            })
+            .collect();
+
+        if conv_msgs.is_empty() {
+            return;
+        }
+
+        let total = conv_msgs.len();
+        let start = total.saturating_sub(max_messages);
+        let slice = &conv_msgs[start..];
+
+        println!();
+        println!(
+            "{}╭─ {}⟡ Chat History:{} {}#{} · {}{} ({} msgs){}",
+            theme.border_accent,
+            theme.brand_primary,
+            theme.reset,
+            theme.brand_secondary,
+            session.id,
+            session.title,
+            theme.text_dim,
+            total,
+            theme.reset
+        );
+        if start > 0 {
+            println!(
+                "{}│{}  {}... ({} earlier messages omitted){}",
+                theme.border_accent, theme.reset, theme.text_dim, start, theme.reset
+            );
+        }
+
+        for msg in slice {
+            let trimmed = msg.content.trim();
+            let lines: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
+            let preview_limit = 3;
+            for (idx, raw_line) in lines.iter().take(preview_limit).enumerate() {
+                let mut line_text: String = raw_line.chars().take(110).collect();
+                if raw_line.chars().count() > 110 {
+                    line_text.push_str("...");
+                }
+                if idx == 0 {
+                    if msg.role == "user" {
+                        println!(
+                            "{}│{}  {}❯ You:{} {}{}",
+                            theme.border_accent,
+                            theme.reset,
+                            theme.info,
+                            theme.reset,
+                            line_text,
+                            theme.reset
+                        );
+                    } else {
+                        println!(
+                            "{}│{}  {}⟡ Nexus:{} {}{}",
+                            theme.border_accent,
+                            theme.reset,
+                            theme.brand_primary,
+                            theme.reset,
+                            line_text,
+                            theme.reset
+                        );
+                    }
+                } else {
+                    println!(
+                        "{}│{}    {}{}",
+                        theme.border_accent, theme.reset, line_text, theme.reset
+                    );
+                }
+            }
+            if lines.len() > preview_limit {
+                println!(
+                    "{}│{}    {}... (+{} more lines){}",
+                    theme.border_accent,
+                    theme.reset,
+                    theme.text_dim,
+                    lines.len() - preview_limit,
+                    theme.reset
+                );
+            }
+        }
+
+        println!(
+            "{}╰─────────────────────────────────────────────────────────────────────────{}\n",
+            theme.border_accent, theme.reset
+        );
+    }
 }
