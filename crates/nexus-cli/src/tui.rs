@@ -402,6 +402,7 @@ impl TuiRenderer {
         session_hash: Option<&str>,
         memory_kb: Option<usize>,
         context_pill: Option<&str>,
+        expand_output: bool,
         theme: &ThemePalette,
     ) {
         let ws_str = workspace.file_name()
@@ -428,8 +429,14 @@ impl TuiRenderer {
             None => "".to_string(),
         };
 
+        let expand_chip = if expand_output {
+            format!(" · {}[expanded]{}", theme.info, theme.reset)
+        } else {
+            format!(" · {}[bg]{}", theme.text_dim, theme.reset)
+        };
+
         println!(
-            "{}╭─ {}{}{}{}{}{}{} · {}{}{} · {}{}idle{}",
+            "{}╭─ {}{}{}{}{}{}{} · {}{}{} · {}{}idle{}{}",
             theme.border,
             theme.text_primary,
             theme.bold,
@@ -443,7 +450,8 @@ impl TuiRenderer {
             theme.reset,
             theme.border,
             theme.text_dim,
-            theme.reset
+            theme.reset,
+            expand_chip
         );
         print!(
             "{}╰─❯{} ",

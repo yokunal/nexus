@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+mod input;
 mod tui;
+use input::{read_prompt_line, PromptOutcome};
 use tui::{ThemePalette, TuiRenderer};
 
 pub type Theme = ThemePalette;
@@ -652,6 +654,16 @@ Your workspace is at: {}.
     let context_budget = ContextBudget::default();
     let mut pending_interrupted_output: Option<String> = None;
     let mut expand_tool_output: bool = cli.expand;
+    let plugin_cmd_names: Vec<String> = plugins
+        .iter()
+        .flat_map(|p| p.commands.iter().map(|c| c.name.clone()))
+        .collect();
+    let mut command_history: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|m| m.role == "user" && m.tool_results.is_none() && !m.content.trim().is_empty())
+        .map(|m| m.content.trim().to_string())
+        .collect();
 
     loop {
         // Non-blocking check for hotloaded skill notifications
@@ -678,13 +690,33 @@ Your workspace is at: {}.
             Some(&session.id),
             get_process_memory_kb(),
             short_pill.as_deref(),
+            expand_tool_output,
             &theme,
         );
         io::stdout().flush()?;
 
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input)? == 0 {
-            break; // EOF
+        let mut input = match read_prompt_line(
+            &workspace_dir,
+            &command_history,
+            &plugin_cmd_names,
+            &mut expand_tool_output,
+            &theme,
+        )? {
+            PromptOutcome::Eof => {
+                println!("Goodbye!");
+                break;
+            }
+            PromptOutcome::Line(line) => line,
+        };
+
+        // Record non-empty input into Up/Down arrow prompt history
+        let trimmed_for_hist = input.trim();
+        if !trimmed_for_hist.is_empty()
+            && trimmed_for_hist != "exit"
+            && trimmed_for_hist != "quit"
+            && command_history.last().map(String::as_str) != Some(trimmed_for_hist)
+        {
+            command_history.push(trimmed_for_hist.to_string());
         }
 
         // Toggle tool output expansion (collapsed background vs full output) via Ctrl+O or /expand
@@ -1142,6 +1174,16 @@ Your workspace is at: {}.
             match session_store.load_session(target_hash) {
                 Ok(loaded) => {
                     session = loaded;
+                    command_history = session
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            m.role == "user"
+                                && m.tool_results.is_none()
+                                && !m.content.trim().is_empty()
+                        })
+                        .map(|m| m.content.trim().to_string())
+                        .collect();
                     println!(
                         "{}✓ Switched active session to #{} ('{}' with {} turns){}",
                         theme.success, session.id, session.title, session.messages.len(), theme.reset
