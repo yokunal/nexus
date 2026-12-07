@@ -20,6 +20,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "/eng",
     "/qa",
     "/loop",
+    "/pav",
     "/ship",
     "/merge",
     "/agents",
@@ -45,6 +46,7 @@ const ARG_COMMANDS: &[&str] = &[
     "/promote",
     "/discard",
     "/loop",
+    "/pav",
     "/merge",
     "/rea",
     "/ceo",
@@ -100,6 +102,7 @@ impl LineBuffer {
         self.cursor += 1;
     }
 
+    #[cfg(test)]
     pub fn insert_str(&mut self, s: &str) {
         for ch in s.chars() {
             self.insert(ch);

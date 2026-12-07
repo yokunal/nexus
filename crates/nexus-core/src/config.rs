@@ -43,6 +43,8 @@ pub struct NexusConfig {
     pub base_url: Option<String>,
     pub model: String,
     #[serde(default)]
+    pub fallback_model: Option<String>,
+    #[serde(default)]
     pub max_tool_turns: Option<usize>,
 }
 
@@ -54,6 +56,7 @@ impl Default for NexusConfig {
             api_key: String::new(),
             base_url: None,
             model: "claude-3-7-sonnet-20250219".to_string(),
+            fallback_model: None,
             max_tool_turns: Some(50),
         }
     }
@@ -90,6 +93,12 @@ impl NexusConfig {
                 .unwrap_or("claude-3-7-sonnet-20250219")
                 .trim()
                 .to_string();
+            let fallback_model = env_obj
+                .get("NEXUS_FALLBACK_MODEL")
+                .or_else(|| env_obj.get("ANTHROPIC_SMALL_FAST_MODEL"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
 
             if !token.is_empty() {
                 return Some(Self {
@@ -98,6 +107,7 @@ impl NexusConfig {
                     api_key: token,
                     base_url,
                     model,
+                    fallback_model,
                     max_tool_turns: Some(50),
                 });
             }
@@ -201,6 +211,7 @@ mod tests {
             api_key: "sk-ant-test-key".to_string(),
             base_url: Some("https://api.aicredits.in".to_string()),
             model: "z-ai/glm-5.3-flash".to_string(),
+            fallback_model: Some("gemini-2.5-flash".to_string()),
             max_tool_turns: Some(50),
         };
 

@@ -9,7 +9,9 @@ path = "src/main.rs"
 
 [dependencies]
 nexus-core = { path = "../nexus-core" }
+nexus-v2 = { path = "../nexus-v2" }
 tokio = { workspace = true }
+async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

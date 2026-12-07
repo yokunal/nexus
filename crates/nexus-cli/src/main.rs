@@ -9,6 +9,7 @@ use nexus_core::memory::MemoryStore;
 use nexus_core::plugins::PluginManager;
 use nexus_core::polyglot::{PolyglotDetector, PolyglotDoctor};
 use nexus_core::provider::anthropic::AnthropicProvider;
+use nexus_core::provider::failover::FailoverProvider;
 use nexus_core::provider::gemini::GeminiProvider;
 use nexus_core::provider::LlmProvider;
 use nexus_core::rea::ReaBridge;
@@ -16,10 +17,73 @@ use nexus_core::sandbox::Sandbox;
 use nexus_core::session::{Message, SessionStore};
 use nexus_core::skills::{SkillManager, SkillWatcher};
 use nexus_core::tools::ToolManager;
+use nexus_v2::{
+    Actor as V2Actor, BackgroundCompactor, CircularWal, CircularWalStore, CompletionResponse,
+    DualModelRouter, ModelClient, NexusV2Error, OrchestratorEngine, PavOrchestrator,
+    Sandbox as V2Sandbox, TokenUsage as V2TokenUsage,
+};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Bridges `nexus_core::provider::LlmProvider` to `nexus_v2::ModelClient` for PAV & Router gates.
+struct CliV2ModelClient {
+    provider: Arc<dyn LlmProvider>,
+}
+
+#[async_trait::async_trait]
+impl ModelClient for CliV2ModelClient {
+    async fn complete(
+        &self,
+        prompt: &str,
+        context: &[nexus_v2::Message],
+    ) -> Result<CompletionResponse, NexusV2Error> {
+        let mut history: Vec<Message> = context
+            .iter()
+            .map(|m| Message {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                tool_calls: None,
+                tool_results: None,
+                timestamp: chrono::Utc::now(),
+            })
+            .collect();
+        history.push(Message {
+            role: "user".to_string(),
+            content: prompt.to_string(),
+            tool_calls: None,
+            tool_results: None,
+            timestamp: chrono::Utc::now(),
+        });
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let msg = self
+            .provider
+            .stream_turn(
+                "You are Nexus 2.0 Verification Gate. Reply strictly with 'PASS' if verified or 'FAIL: <reason>'.",
+                &history,
+                &[],
+                tx,
+            )
+            .await
+            .map_err(|e| NexusV2Error::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?;
+        let _ = drain.await;
+
+        Ok(CompletionResponse {
+            text: msg.content,
+            token_usage: V2TokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            },
+        })
+    }
+
+    async fn health_check(&self) -> Result<bool, NexusV2Error> {
+        Ok(true)
+    }
+}
 
 mod input;
 mod tui;
@@ -49,6 +113,10 @@ struct Cli {
     /// Model to use for generation
     #[arg(long, default_value = "claude-3-7-sonnet-20250219")]
     model: String,
+
+    /// Optional fallback model for automatic dual-model failover on errors/rate-limits
+    #[arg(long)]
+    fallback_model: Option<String>,
 
     /// Automatically approve all tool execution requests
     #[arg(long)]
@@ -221,6 +289,7 @@ fn try_import_claude_settings() -> Option<NexusConfig> {
                             api_key: token,
                             base_url,
                             model,
+                            fallback_model: None,
                             max_tool_turns: Some(50),
                         });
                     }
@@ -400,6 +469,7 @@ fn run_setup_wizard() -> io::Result<NexusConfig> {
         api_key,
         base_url,
         model: default_model,
+        fallback_model: None,
         max_tool_turns: Some(50),
     };
 
@@ -592,7 +662,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         || config.model.contains("gemini")
         || config.base_url.as_deref().unwrap_or("").contains("googleapis.com");
 
-    let provider: Arc<dyn LlmProvider> = if is_gemini {
+    let base_provider: Arc<dyn LlmProvider> = if is_gemini {
         let model_target = if config.model == "claude-3-7-sonnet-20250219" {
             "gemini-2.5-flash".to_string()
         } else {
@@ -610,6 +680,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Arc::new(provider_builder)
     };
+
+    let fallback_model_name = cli
+        .fallback_model
+        .clone()
+        .or_else(|| std::env::var("NEXUS_FALLBACK_MODEL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| config.fallback_model.clone())
+        .filter(|fb| !fb.trim().is_empty() && fb != &config.model);
+
+    let mut failover_handle: Option<Arc<FailoverProvider>> = None;
+    let provider: Arc<dyn LlmProvider> = if let Some(ref fb_name) = fallback_model_name {
+        if let Some(fb_provider) = base_provider.with_model(fb_name) {
+            let fp = Arc::new(FailoverProvider::new(base_provider.clone(), fb_provider, fb_name));
+            failover_handle = Some(fp.clone());
+            fp
+        } else {
+            base_provider.clone()
+        }
+    } else {
+        base_provider.clone()
+    };
+
+    let mut v2_wal = CircularWal::new(nexus_dir.join("engine.wal"), 1000);
+    let mut wal_frames_count = v2_wal.recover().await.map(|r| r.len()).unwrap_or(0);
+
     let tool_manager = Arc::new(tool_manager_builder.with_provider(provider.clone()));
     let tool_defs = ToolManager::tool_definitions();
 
@@ -804,6 +898,7 @@ Your workspace is at: {}.
                 "  /qa                     - Run automated QA loop (check, test, fix, re-verify)"
             );
             println!("  /loop [goal]            - Run autonomous execution loop (Plan-Act-Verify) until goal is 100% met");
+            println!("  /pav [goal]             - Execute Nexus 2.0 structured PAV Orchestrator + WAL gate");
             println!("  /ship                   - Run pre-landing ship verification (clean tree, clippy, test gate)");
             println!("  /merge [branch]         - Merge a preserved subagent branch into current working branch");
             println!("  /agents                 - List registered subagent roster (scout, planner, reviewer, worker)");
@@ -920,6 +1015,19 @@ Your workspace is at: {}.
             }
             println!("  Session ID:         {}", session.id);
             println!("  Model:              {}", config.model);
+            if let Some(ref fp) = failover_handle {
+                println!(
+                    "  Failover Router:    {} (failovers triggered: {})",
+                    fp.fallback_model(),
+                    fp.failover_count()
+                );
+            } else {
+                println!("  Failover Router:    Disabled (pass --fallback-model <model> to enable)");
+            }
+            println!(
+                "  Circular WAL (v2):  {} CRC32 frame(s) (.nexus/engine.wal)",
+                wal_frames_count
+            );
             println!("  Theme:              {} ({:?})", theme.name, config.color_mode);
             println!("  Display Mode:       {:?}", config.display_mode);
             println!("  SQLite Cache:       256 KB");
@@ -1262,6 +1370,68 @@ Your workspace is at: {}.
             continue;
         }
 
+        if trimmed == "/pav" || trimmed.starts_with("/pav ") {
+            let goal = trimmed.strip_prefix("/pav").unwrap_or("").trim();
+            let goal = if goal.is_empty() {
+                "Verify workspace build & health"
+            } else {
+                goal
+            };
+            println!(
+                "{}╭─ ⟡ Nexus 2.0 PAV Orchestrator ──────────────────────────{}",
+                theme.border_accent, theme.reset
+            );
+            println!("{}│{} Goal: {}", theme.border_accent, theme.reset, goal);
+
+            let primary_v2: Arc<dyn ModelClient> = Arc::new(CliV2ModelClient {
+                provider: base_provider.clone(),
+            });
+            let v2_router: Arc<dyn ModelClient> = if let Some(ref fb_name) = fallback_model_name {
+                if let Some(fb_p) = base_provider.with_model(fb_name) {
+                    let fb_v2: Arc<dyn ModelClient> = Arc::new(CliV2ModelClient { provider: fb_p });
+                    Arc::new(DualModelRouter::new(primary_v2, fb_v2))
+                } else {
+                    primary_v2
+                }
+            } else {
+                primary_v2
+            };
+
+            let pav_wal = CircularWal::new(nexus_dir.join("pav.wal"), 256);
+            let mut orchestrator = PavOrchestrator::new(
+                v2_router,
+                V2Actor::new(V2Sandbox::new(&workspace_dir)),
+                pav_wal,
+                3,
+            );
+            match orchestrator.execute_task(goal).await {
+                Ok(res) => {
+                    println!(
+                        "{}│{} {}✓{} {} (iterations: {}, task: {}){}",
+                        theme.border_accent,
+                        theme.reset,
+                        theme.success,
+                        theme.reset,
+                        res.summary,
+                        res.iterations,
+                        &res.task_id[..8.min(res.task_id.len())],
+                        theme.reset
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "{}│{} {}✗{} PAV Error: {}{}",
+                        theme.border_accent, theme.reset, theme.error, theme.reset, err, theme.reset
+                    );
+                }
+            }
+            println!(
+                "{}╰─────────────────────────────────────────────────────────{}",
+                theme.border_accent, theme.reset
+            );
+            continue;
+        }
+
         if trimmed == "/benchmark" || trimmed == "/bench" {
             println!("\x1b[1;36m[Benchmark Runner]\x1b[0m Executing local air-gapped industry benchmark battery...");
             let py_cmd = if cfg!(windows) { "python" } else { "python3" };
@@ -1577,6 +1747,13 @@ Your workspace is at: {}.
             }
             turn_counter += 1;
             let turn_id = format!("{}-turn-{}", session.id, turn_counter);
+            if v2_wal
+                .append_frame(1, format!("turn:{}:{}", session.id, turn_counter).as_bytes())
+                .await
+                .is_ok()
+            {
+                wal_frames_count += 1;
+            }
 
             let (tx, mut rx) = mpsc::channel(64);
             let provider_clone = provider.clone();
@@ -1770,6 +1947,22 @@ Your workspace is at: {}.
                         expand_tool_output,
                         &theme,
                     );
+                    if v2_wal
+                        .append_frame(
+                            2,
+                            format!(
+                                "tool:{}:{}:{}ms",
+                                call.name,
+                                if result.is_error { "err" } else { "ok" },
+                                elapsed.as_millis()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        wal_frames_count += 1;
+                    }
 
                     if !result.is_error {
                         consecutive_failures.clear();
@@ -1853,6 +2046,30 @@ Your workspace is at: {}.
             } else {
                 turn_active = false;
             }
+        }
+
+        if v2_wal
+            .append_frame(
+                4,
+                format!(
+                    "done:{}:steps={}:tokens={}",
+                    session.id,
+                    total_steps,
+                    last_turn_usage
+                        .as_ref()
+                        .map(|u| u.input_tokens + u.output_tokens)
+                        .unwrap_or(0)
+                )
+                .as_bytes(),
+            )
+            .await
+            .is_ok()
+        {
+            wal_frames_count += 1;
+        }
+        if wal_frames_count > 1000 {
+            let _ = BackgroundCompactor::auto_compact_if_needed(&mut v2_wal).await;
+            wal_frames_count = v2_wal.recover().await.map(|r| r.len()).unwrap_or(wal_frames_count);
         }
 
         if total_steps > 0 {
