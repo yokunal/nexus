@@ -725,7 +725,7 @@ Your workspace is at: {}.
 {}
 
 ### Autonomous Tool & CLI Execution Guidelines:
-1. You have direct access to tools: `run_command` (shell execution), `read_file`, `write_file`, `edit_file`, `cargo_check`, and `lsp_*`.
+1. You have direct access to tools: `glob` (file discovery), `grep` (content search), `read_file`, `write_file`, `edit_file`, `run_command` (shell execution), `cargo_check`, `code_check`, and `lsp_*`. Use `glob` and `grep` instead of spawning `find` or `grep` via `run_command`.
 2. Be proactive: when the user asks you to inspect, build, test, refactor, or fix an issue, execute the appropriate tools directly rather than merely giving conversational advice.
 3. Always inspect files using `read_file` before modifying them.
 4. Prefer focused surgical edits using `edit_file` over overwriting entire files. Preserve all existing comments, docstrings, tests, and formatting intact.

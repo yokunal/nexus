@@ -5,6 +5,7 @@ pub mod memory;
 pub mod rea;
 pub mod read_file;
 pub mod run_command;
+pub mod search;
 pub mod skill;
 pub mod write_file;
 
@@ -27,6 +28,8 @@ pub enum ToolError {
     Edit(#[from] edit_file::EditError),
     #[error("Command error: {0}")]
     Command(#[from] run_command::CommandError),
+    #[error("Search error: {0}")]
+    Search(#[from] search::SearchError),
     #[error("Cargo check error: {0}")]
     CargoCheck(#[from] cargo_check::CargoCheckError),
     #[error("Polyglot error: {0}")]
@@ -347,6 +350,34 @@ impl ToolManager {
                     "properties": {}
                 }
             }),
+            serde_json::json!({
+                "name": "glob",
+                "description": "Fast file discovery by glob pattern (e.g. '**/*.rs', 'crates/*/src/*.toml') inside the workspace, skipping .git/target/node_modules.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Glob pattern to match (supports *, **, ?, {a,b})." },
+                        "path": { "type": "string", "description": "Optional relative subdirectory to narrow search." },
+                        "limit": { "type": "integer", "description": "Max files to return (default 200)." }
+                    },
+                    "required": ["pattern"]
+                }
+            }),
+            serde_json::json!({
+                "name": "grep",
+                "description": "Fast content search across workspace text files with line numbers, optional glob filter, and case-insensitive toggle.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Text pattern to search for." },
+                        "path": { "type": "string", "description": "Optional relative file or directory to search within." },
+                        "glob": { "type": "string", "description": "Optional filename/path glob filter (e.g. '*.rs', '*.md')." },
+                        "case_insensitive": { "type": "boolean", "description": "Match ignoring case (default false)." },
+                        "limit": { "type": "integer", "description": "Max matches to return (default 100)." }
+                    },
+                    "required": ["pattern"]
+                }
+            }),
         ]
     }
 
@@ -369,6 +400,8 @@ impl ToolManager {
             "distill_memory" => self.handle_distill_memory(call).await,
             "invoke_subagent" => self.handle_invoke_subagent(call).await,
             "list_agents" => self.handle_list_agents().await,
+            "glob" => self.handle_glob(call).await,
+            "grep" => self.handle_grep(call).await,
             other => Err(ToolError::UnknownTool(other.to_string())),
         };
 
@@ -433,6 +466,63 @@ impl ToolManager {
             "Successfully edited {} via {:?} (lines {}-{})",
             path_str, report.tier, report.start_line, report.end_line
         ))
+    }
+
+    async fn handle_glob(&self, call: &ToolCall) -> Result<String, ToolError> {
+        let pattern = call.arguments["pattern"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidArguments("Missing 'pattern'".to_string()))?;
+        let search_root = if let Some(rel) = call.arguments["path"].as_str() {
+            self.sandbox.resolve_path(rel)?
+        } else {
+            self.sandbox.workspace_root().to_path_buf()
+        };
+        let limit = call.arguments["limit"].as_u64().unwrap_or(200) as usize;
+
+        let (files, truncated) =
+            search::execute_glob(self.sandbox.workspace_root(), &search_root, pattern, limit)?;
+        if files.is_empty() {
+            return Ok(format!("No files matched pattern '{}'", pattern));
+        }
+        let mut out = files.join("\n");
+        if truncated {
+            out.push_str(&format!("\n... (truncated at {} files)", files.len()));
+        }
+        Ok(out)
+    }
+
+    async fn handle_grep(&self, call: &ToolCall) -> Result<String, ToolError> {
+        let pattern = call.arguments["pattern"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidArguments("Missing 'pattern'".to_string()))?;
+        let target_path = if let Some(rel) = call.arguments["path"].as_str() {
+            self.sandbox.resolve_path(rel)?
+        } else {
+            self.sandbox.workspace_root().to_path_buf()
+        };
+        let file_glob = call.arguments["glob"].as_str();
+        let case_insensitive = call.arguments["case_insensitive"].as_bool().unwrap_or(false);
+        let limit = call.arguments["limit"].as_u64().unwrap_or(100) as usize;
+
+        let (matches, truncated) = search::execute_grep(
+            self.sandbox.workspace_root(),
+            &target_path,
+            pattern,
+            file_glob,
+            case_insensitive,
+            limit,
+        )?;
+        if matches.is_empty() {
+            return Ok(format!("No matches found for '{}'", pattern));
+        }
+        let mut out = String::new();
+        for m in &matches {
+            out.push_str(&format!("{}:{}: {}\n", m.path, m.line_number, m.line_text));
+        }
+        if truncated {
+            out.push_str(&format!("... (truncated at {} matches)", matches.len()));
+        }
+        Ok(out.trim_end().to_string())
     }
 
     async fn handle_command(&self, call: &ToolCall) -> Result<String, ToolError> {

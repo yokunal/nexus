@@ -602,6 +602,20 @@ impl TuiRenderer {
                     theme.reset
                 );
             }
+            "glob" => {
+                let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+                println!(
+                    "{}╭─ {}🗂️ Glob:{} {}{}{}",
+                    theme.border, theme.info, theme.bold, theme.text_primary, pat, theme.reset
+                );
+            }
+            "grep" => {
+                let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                println!(
+                    "{}╭─ {}🔎 Grep:{} {}{}{}",
+                    theme.border, theme.info, theme.bold, theme.text_primary, pat, theme.reset
+                );
+            }
             other => {
                 println!(
                     "{}╭─ {}⟡ Tool Invocation:{} {}{}{}",
@@ -781,6 +795,38 @@ impl TuiRenderer {
                         );
                     }
                 }
+            }
+            "glob" | "grep" => {
+                let lines: Vec<&str> = output.lines().collect();
+                if expand && success {
+                    for l in lines.iter().take(20) {
+                        println!("{}│{}  {}{}", theme.border, theme.reset, l, theme.reset);
+                    }
+                    if lines.len() > 20 {
+                        println!(
+                            "{}│{}  {}... ({} more lines){}",
+                            theme.border,
+                            theme.reset,
+                            theme.text_dim,
+                            lines.len() - 20,
+                            theme.reset
+                        );
+                    }
+                }
+                let count_hint = if success {
+                    format!(
+                        "{} match(es) {}[Ctrl+O to expand]{}",
+                        lines.len(),
+                        theme.text_dim,
+                        theme.reset
+                    )
+                } else {
+                    "Search Failed".to_string()
+                };
+                println!(
+                    "{}╰─ {}{} Done:{} {}{}{}",
+                    theme.border, color, icon, theme.reset, count_hint, dur_str, theme.reset
+                );
             }
             _ => {
                 println!(

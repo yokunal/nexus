@@ -12,11 +12,11 @@
 **Nexus** is a fast, lightweight (~6.1 MB release binary), autonomous AI coding cockpit built in native Rust (Edition 2021). Built to rival and extend terminal coding assistants like Claude Code, Nexus combines deterministic compiler/LSP diagnostics, crash-safe append-only Write-Ahead Logging (WAL), zero-lock **Neural-FS** session memory with 7-character Git-style hashes (`#4419ae4`), parallel multi-agent swarms, and a modern **Tri-Fusion TUI**.
 
 ### Key Highlights
-- **Tri-Fusion Terminal UI:** ASCII onboarding banner, animated `⟡ Nexus is thinking...` spinner, styled `<thinking>` reasoning blocks, silent background bash execution (collapsed one-line status cards), and instant **`Ctrl+O` / `/expand`** output toggling.
-- **Neural-FS Zero-Lock Session Memory:** Append-only `.jsonl` transcripts and `manifest.tsv` index with deterministic 7-char Git-style hashes—resume any session instantly with `nexus -r <hash>` or `nexus -c`.
-- **Autonomous Plan-Act-Verify (PAV) Engine:** Configurable step ceilings (`--max-steps`, default `50`), unattended `-a / --autonomous` mode, automatic in-flight context compaction, and stuck-loop circuit breakers.
-- **Safety & Durability:** Workspace path sandboxing, destructive-command quarantine, CRC32-verified circular WAL persistence, and automatic per-turn Git snapshots.
-- **Verified Quality:** Backed by the Nexus 2.0 Crucible Test Battery (75/75 test cases across 5 vectors in `crates/nexus-v2`, plus `nexus-core` unit and integration suites).
+- **Tri-Fusion Terminal UI & Raw-Mode Editor:** ASCII onboarding banner, animated `⟡ Nexus is thinking...` spinner, styled `<thinking>` reasoning blocks, silent background bash execution, instant **`Ctrl+O` / `/expand`** output toggling, Up/Down arrow history, and **`Tab`** autocomplete (`/` commands & `@file` paths).
+- **Neural-FS Zero-Lock Session Memory:** Append-only `.jsonl` transcripts and `manifest.tsv` index with deterministic 7-char Git-style hashes (`nexus -r <hash>` / `nexus -c`), auto-titled sessions, and visible chat history replay on resume.
+- **Autonomous Plan-Act-Verify (PAV) & Dual-Model Failover:** Configurable step ceilings (`--max-steps`, default `50`), unattended `-a / --autonomous` mode, automatic `--fallback-model` failover, `/pav` gate, and in-flight context compaction.
+- **Native Search & Safety:** Built-in workspace `glob` and `grep` tools, path sandboxing, destructive-command quarantine, CRC32-verified circular WAL persistence (`.nexus/engine.wal`), and automatic per-turn Git snapshots.
+- **Verified Quality:** Backed by the Nexus 2.0 Crucible Test Battery (75/75 test cases across 5 vectors in `crates/nexus-v2`, plus `nexus-core` & `nexus-cli` unit and integration suites).
 
 ---
 
@@ -158,17 +158,18 @@ nexus -c
 # Resume a specific session by 7-character hash (or UUID)
 nexus -r 4419ae4
 
-# Run in autonomous mode with an expanded 50-step ceiling and verbose tool output
-nexus -a --max-steps 50 --expand
+# Run in autonomous mode with an expanded 50-step ceiling, fallback failover, and verbose output
+nexus -a --max-steps 50 --fallback-model gemini-2.5-pro --expand
 
 # Search cross-session memory and exit
 nexus -s "write-ahead log"
 ```
 
 ### Interactive TUI Controls & Slash Commands
-- **`Ctrl+O` / `/expand`** — Toggle between collapsed background shell execution and full stdout/stderr output
-- **`/sessions` & `/resume <hash>`** — Browse recent sessions by 7-char hash and switch conversations live
-- **`/doctor`**, **`/qa`**, **`/loop [goal]`**, **`/ship`** — Run diagnostics, automated QA loops, PAV execution, and pre-landing verification
+- **`Ctrl+O` / `/expand`** — Toggle between collapsed background shell execution and full stdout/stderr output instantaneously
+- **`Tab` / `↑` `↓`** — Autocomplete `/` commands or `@file` workspace paths, and cycle through session prompt history
+- **`/sessions` & `/resume <hash>`** — Browse recent sessions by 7-char hash and switch conversations with visible chat replay
+- **`/doctor`**, **`/qa`**, **`/loop [goal]`**, **`/pav [goal]`**, **`/ship`** — Run diagnostics, automated QA loops, PAV execution, and pre-landing verification
 - **`/compact [focus]`**, **`/context`**, **`/tokens`** — Inspect context window budget and compact session history
 - **`/theme [name]`** — Switch terminal color palettes (`claude`, `cyberpunk`, `tokyo`, `amber`, `nordic`, `light`, `plain`)
 
