@@ -1030,12 +1030,14 @@ dependencies = [
 name = "nexus-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "clap",
  "crossterm",
  "futures",
  "nexus-core",
  "nexus-lsp",
+ "nexus-v2",
  "ratatui",
  "serde",
  "serde_json",
