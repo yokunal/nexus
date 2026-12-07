@@ -527,7 +527,12 @@ impl TuiRenderer {
                 println!("{}╰───────────────────────────────────────────────────{}", theme.border_accent, theme.reset);
             }
             "run_command" => {
-                let cmd = args.get("CommandLine").or_else(|| args.get("cmd")).and_then(|v| v.as_str()).unwrap_or("");
+                let cmd = args
+                    .get("command")
+                    .or_else(|| args.get("CommandLine"))
+                    .or_else(|| args.get("cmd"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 println!(
                     "{}╭─ {}⚡ Shell:{} {}{}{} {}[background]{}",
                     theme.border_accent,

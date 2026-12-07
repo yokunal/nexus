@@ -1,4 +1,7 @@
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+};
+use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -7,52 +10,27 @@ use crate::tui::ThemePalette;
 
 const BUILTIN_COMMANDS: &[&str] = &[
     "/help",
+    "/clear",
+    "/undo",
+    "/model",
     "/expand",
-    "/doctor",
-    "/compact",
-    "/context",
-    "/continue",
-    "/theme",
-    "/tokens",
-    "/setup",
-    "/status",
-    "/ceo",
-    "/eng",
-    "/qa",
-    "/loop",
-    "/pav",
-    "/ship",
-    "/merge",
-    "/agents",
-    "/skills",
-    "/promote",
-    "/discard",
     "/sessions",
     "/resume",
-    "/recall",
-    "/remember",
-    "/bench-memory",
-    "/benchmark",
-    "/rea",
-    "/plugins",
+    "/compact",
+    "/status",
+    "/loop",
+    "/doctor",
+    "/theme",
+    "/setup",
+    "/continue",
 ];
 
 const ARG_COMMANDS: &[&str] = &[
+    "/model",
     "/resume",
     "/theme",
     "/compact",
-    "/recall",
-    "/remember",
-    "/promote",
-    "/discard",
     "/loop",
-    "/pav",
-    "/merge",
-    "/rea",
-    "/ceo",
-    "/eng",
-    "/qa",
-    "/ship",
 ];
 
 /// RAII guard guaranteeing terminal raw mode is restored even on panic or early return.
@@ -61,12 +39,14 @@ struct RawModeGuard;
 impl RawModeGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
         Ok(Self)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
     }
 }
@@ -326,12 +306,25 @@ pub fn read_prompt_line(
     let mut draft = String::new();
 
     loop {
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
+        match event::read()? {
+            Event::Paste(pasted) => {
+                let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+                let line_count = normalized.lines().count().max(1);
+                for ch in normalized.chars() {
+                    buf.insert(ch);
+                }
+                if normalized.contains('\n') {
+                    print!(
+                        "\r\x1b[2K{}  [📋 Pasted {} line(s) · Enter to submit · Ctrl+U to clear]{}\r\n",
+                        theme.info, line_count, theme.reset
+                    );
+                }
+                redraw_prompt_line(&buf, theme)?;
+            }
+            Event::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
 
         match (key.code, key.modifiers) {
             // Instant Ctrl+O toggle without pressing Enter
@@ -532,6 +525,9 @@ pub fn read_prompt_line(
                 buf.insert(ch);
                 redraw_prompt_line(&buf, theme)?;
             }
+                _ => {}
+            }
+            }
             _ => {}
         }
     }
@@ -568,9 +564,13 @@ mod tests {
         let multi = find_slash_completions("/co", &plugins);
         assert_eq!(
             multi,
-            vec!["/compact".to_string(), "/context".to_string(), "/continue".to_string()]
+            vec!["/compact".to_string(), "/continue".to_string()]
         );
         assert_eq!(longest_common_prefix(&multi), "/co".to_string());
+
+        assert_eq!(find_slash_completions("/un", &plugins), vec!["/undo".to_string()]);
+        assert_eq!(find_slash_completions("/mo", &plugins), vec!["/model".to_string()]);
+        assert_eq!(find_slash_completions("/cl", &plugins), vec!["/clear".to_string()]);
 
         let plugin_match = find_slash_completions("/cus", &plugins);
         assert_eq!(plugin_match, vec!["/custom-audit".to_string()]);

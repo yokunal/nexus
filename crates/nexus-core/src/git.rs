@@ -161,6 +161,57 @@ impl GitSnapshotManager {
             created_at: chrono::Utc::now(),
         }))
     }
+
+    /// Restores the workspace to the state captured in `snapshot` and removes files created in that turn.
+    pub fn restore_turn_snapshot(
+        workspace: &Path,
+        snapshot: &TurnSnapshot,
+        files_created: &[String],
+    ) -> Result<(), GitError> {
+        if !Self::is_git_repo(workspace) {
+            return Err(GitError::CommandFailed(
+                "Workspace is not a git repository".to_string(),
+            ));
+        }
+
+        // Remove newly created files from the reverted turn before restoring pre-turn content
+        for rel in files_created {
+            let candidate = workspace.join(rel);
+            if candidate.is_file() {
+                let _ = std::fs::remove_file(&candidate);
+            }
+        }
+
+        let reset_out = Command::new("git")
+            .arg("checkout")
+            .arg("HEAD")
+            .arg("--")
+            .arg(".")
+            .current_dir(workspace)
+            .output()?;
+        if !reset_out.status.success() {
+            return Err(GitError::CommandFailed(
+                String::from_utf8_lossy(&reset_out.stderr).to_string(),
+            ));
+        }
+
+        if snapshot.had_uncommitted_changes {
+            let apply_out = Command::new("git")
+                .arg("stash")
+                .arg("apply")
+                .arg("--quiet")
+                .arg(&snapshot.commit_or_stash_sha)
+                .current_dir(workspace)
+                .output()?;
+            if !apply_out.status.success() {
+                return Err(GitError::CommandFailed(
+                    String::from_utf8_lossy(&apply_out.stderr).to_string(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +245,46 @@ mod tests {
         let snap = snapshot.unwrap();
         assert_eq!(snap.turn_id, "test-turn-123");
         assert!(!snap.commit_or_stash_sha.is_empty());
+    }
+
+    #[test]
+    fn test_restore_turn_snapshot_reverts_changes() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("nexus_undo_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        Command::new("git").arg("init").current_dir(&temp_dir).output().unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@nexus.local"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Nexus Test"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        std::fs::write(temp_dir.join("lib.rs"), "pub fn v1() {}\n").unwrap();
+        Command::new("git").args(["add", "."]).current_dir(&temp_dir).output().unwrap();
+        Command::new("git").args(["commit", "-m", "init"]).current_dir(&temp_dir).output().unwrap();
+
+        // Take snapshot on clean tree, then simulate AI edits + file creation
+        let snap = GitSnapshotManager::create_turn_snapshot(&temp_dir, "t1")
+            .unwrap()
+            .unwrap();
+        std::fs::write(temp_dir.join("lib.rs"), "pub fn broken() {}\n").unwrap();
+        std::fs::write(temp_dir.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+
+        GitSnapshotManager::restore_turn_snapshot(&temp_dir, &snap, &["extra.rs".to_string()])
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(temp_dir.join("lib.rs")).unwrap(),
+            "pub fn v1() {}\n"
+        );
+        assert!(!temp_dir.join("extra.rs").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -121,7 +121,11 @@ impl ToolManager {
 
     /// Returns the JSON schema definitions of our core tools for the LLM API.
     pub fn tool_definitions() -> Vec<serde_json::Value> {
-        vec![
+        Self::tool_definitions_with_options(false)
+    }
+
+    pub fn tool_definitions_with_options(include_dev_tools: bool) -> Vec<serde_json::Value> {
+        let mut defs = vec![
             serde_json::json!({
                 "name": "read_file",
                 "description": "Read content from a file within the workspace, optionally specifying line ranges.",
@@ -226,43 +230,6 @@ impl ToolManager {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "Relative path to the file." }
-                    },
-                    "required": ["path"]
-                }
-            }),
-            serde_json::json!({
-                "name": "synthesize_skill",
-                "description": "Create and stage a new specialized AI skill in the quarantined staging folder (.nexus/staging/skills/<name>/SKILL.md) for immediate test-drive.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Skill name in kebab-case (e.g. 'benchmark-runner')." },
-                        "description": { "type": "string", "description": "Short 1-line description of what this skill does." },
-                        "instructions": { "type": "string", "description": "Detailed instructions, workflows, and guidelines in markdown." }
-                    },
-                    "required": ["name", "description", "instructions"]
-                }
-            }),
-            serde_json::json!({
-                "name": "list_skills",
-                "description": "List all active permanent and staged skills loaded in the workspace.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {}
-                }
-            }),
-            serde_json::json!({
-                "name": "rea_inspect_binary",
-                "description": "Inspect an ELF/Mach-O/PE binary using the opt-in REA (Reverse Engineer Anything) CLI.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Path to binary file." },
-                        "mode": {
-                            "type": "string",
-                            "enum": ["overview", "objdump", "version"],
-                            "description": "Inspection mode: 'overview' for summary, 'objdump' for disassembly, or 'version'."
-                        }
                     },
                     "required": ["path"]
                 }
@@ -378,7 +345,51 @@ impl ToolManager {
                     "required": ["pattern"]
                 }
             }),
-        ]
+        ];
+
+        if include_dev_tools {
+            defs.extend([
+                serde_json::json!({
+                    "name": "synthesize_skill",
+                    "description": "Create and stage a new specialized AI skill in the quarantined staging folder (.nexus/staging/skills/<name>/SKILL.md) for immediate test-drive.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Skill name in kebab-case (e.g. 'benchmark-runner')." },
+                            "description": { "type": "string", "description": "Short 1-line description of what this skill does." },
+                            "instructions": { "type": "string", "description": "Detailed instructions, workflows, and guidelines in markdown." }
+                        },
+                        "required": ["name", "description", "instructions"]
+                    }
+                }),
+                serde_json::json!({
+                    "name": "list_skills",
+                    "description": "List all active permanent and staged skills loaded in the workspace.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {}
+                    }
+                }),
+                serde_json::json!({
+                    "name": "rea_inspect_binary",
+                    "description": "Inspect an ELF/Mach-O/PE binary using the opt-in REA (Reverse Engineer Anything) CLI.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Path to binary file." },
+                            "mode": {
+                                "type": "string",
+                                "enum": ["overview", "objdump", "version"],
+                                "description": "Inspection mode: 'overview' for summary, 'objdump' for disassembly, or 'version'."
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }),
+            ]);
+        }
+
+        defs
     }
 
     /// Dispatches and executes a tool call safely within the sandbox.

@@ -152,6 +152,10 @@ Nexus provides a rich set of command-line flags and interactive TUI controls:
 # Start an interactive coding session in the current workspace
 nexus
 
+# One-shot prompt or piped stdin review
+nexus "explain this Rust borrow error"
+git diff | nexus "review these changes"
+
 # Continue the most recent session seamlessly
 nexus -c
 
@@ -167,11 +171,11 @@ nexus -s "write-ahead log"
 
 ### Interactive TUI Controls & Slash Commands
 - **`Ctrl+O` / `/expand`** — Toggle between collapsed background shell execution and full stdout/stderr output instantaneously
-- **`Tab` / `↑` `↓`** — Autocomplete `/` commands or `@file` workspace paths, and cycle through session prompt history
+- **`Tab` / `↑` `↓` / Bracketed Paste** — Autocomplete `/` commands or `@file` paths, cycle prompt history, and paste multi-line snippets safely without premature Enter submission
+- **`/clear`, `/undo`, `/model [name]`** — Start a fresh session, revert the workspace to the pre-turn Git snapshot, or switch models mid-session
 - **`/sessions` & `/resume <hash>`** — Browse recent sessions by 7-char hash and switch conversations with visible chat replay
-- **`/doctor`**, **`/qa`**, **`/loop [goal]`**, **`/pav [goal]`**, **`/ship`** — Run diagnostics, automated QA loops, PAV execution, and pre-landing verification
-- **`/compact [focus]`**, **`/context`**, **`/tokens`** — Inspect context window budget and compact session history
-- **`/theme [name]`** — Switch terminal color palettes (`claude`, `cyberpunk`, `tokyo`, `amber`, `nordic`, `light`, `plain`)
+- **`/status`, `/compact [focus]`** — Unified RAM, token/cache, context budget, failover router, and compaction controls
+- **`/loop [goal]`, `/doctor`, `/qa`** — Run autonomous Plan-Act-Verify loops and automated diagnostics (plus `[y/n/a]` shell confirmation in interactive mode)
 
 ---
 

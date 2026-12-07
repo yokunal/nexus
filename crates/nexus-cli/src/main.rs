@@ -3,7 +3,7 @@ use nexus_core::agent::{AgentDiscovery, AgentSource};
 use nexus_core::config::{ColorMode, DisplayMode, NexusConfig};
 use nexus_core::context::{ContextBudget, InterruptedOutputManager, MacroCompactor};
 use nexus_core::events::NexusEvent;
-use nexus_core::git::GitSnapshotManager;
+use nexus_core::git::{GitSnapshotManager, TurnSnapshot};
 use nexus_core::gstack::{GStackEngine, GStackReviewMode};
 use nexus_core::memory::MemoryStore;
 use nexus_core::plugins::PluginManager;
@@ -16,79 +16,104 @@ use nexus_core::rea::ReaBridge;
 use nexus_core::sandbox::Sandbox;
 use nexus_core::session::{Message, SessionStore};
 use nexus_core::skills::{SkillManager, SkillWatcher};
-use nexus_core::tools::ToolManager;
-use nexus_v2::{
-    Actor as V2Actor, BackgroundCompactor, CircularWal, CircularWalStore, CompletionResponse,
-    DualModelRouter, ModelClient, NexusV2Error, OrchestratorEngine, PavOrchestrator,
-    Sandbox as V2Sandbox, TokenUsage as V2TokenUsage,
-};
-use std::io::{self, BufRead, Write};
+use nexus_core::tools::{ToolManager, ToolResult};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Bridges `nexus_core::provider::LlmProvider` to `nexus_v2::ModelClient` for PAV & Router gates.
-struct CliV2ModelClient {
-    provider: Arc<dyn LlmProvider>,
-}
-
-#[async_trait::async_trait]
-impl ModelClient for CliV2ModelClient {
-    async fn complete(
-        &self,
-        prompt: &str,
-        context: &[nexus_v2::Message],
-    ) -> Result<CompletionResponse, NexusV2Error> {
-        let mut history: Vec<Message> = context
-            .iter()
-            .map(|m| Message {
-                role: m.role.clone(),
-                content: m.content.clone(),
-                tool_calls: None,
-                tool_results: None,
-                timestamp: chrono::Utc::now(),
-            })
-            .collect();
-        history.push(Message {
-            role: "user".to_string(),
-            content: prompt.to_string(),
-            tool_calls: None,
-            tool_results: None,
-            timestamp: chrono::Utc::now(),
-        });
-
-        let (tx, mut rx) = mpsc::channel(32);
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let msg = self
-            .provider
-            .stream_turn(
-                "You are Nexus 2.0 Verification Gate. Reply strictly with 'PASS' if verified or 'FAIL: <reason>'.",
-                &history,
-                &[],
-                tx,
-            )
-            .await
-            .map_err(|e| NexusV2Error::Io(io::Error::new(io::ErrorKind::Other, e.to_string())))?;
-        let _ = drain.await;
-
-        Ok(CompletionResponse {
-            text: msg.content,
-            token_usage: V2TokenUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            },
-        })
-    }
-
-    async fn health_check(&self) -> Result<bool, NexusV2Error> {
-        Ok(true)
-    }
-}
-
 mod input;
+mod markdown;
 mod tui;
 use input::{read_prompt_line, PromptOutcome};
+use markdown::StreamingMarkdownRenderer;
 use tui::{ThemePalette, TuiRenderer};
+
+fn build_provider_bundle(
+    config: &NexusConfig,
+    final_key: &str,
+    fallback_model_name: Option<&str>,
+) -> (Arc<dyn LlmProvider>, Option<Arc<FailoverProvider>>) {
+    let is_gemini = final_key.starts_with("AIzaSy")
+        || final_key.starts_with("AQ.")
+        || config.model.contains("gemini")
+        || config
+            .base_url
+            .as_deref()
+            .unwrap_or("")
+            .contains("googleapis.com");
+
+    let base_provider: Arc<dyn LlmProvider> = if is_gemini {
+        let model_target = if config.model == "claude-3-7-sonnet-20250219" {
+            "gemini-2.5-flash".to_string()
+        } else {
+            config.model.clone()
+        };
+        let mut gemini_builder = GeminiProvider::new(final_key.to_string(), Some(model_target));
+        if let Some(ref b) = config.base_url {
+            gemini_builder = gemini_builder.with_base_url(b.clone());
+        }
+        Arc::new(gemini_builder)
+    } else {
+        let mut provider_builder =
+            AnthropicProvider::new(final_key.to_string(), Some(config.model.clone()));
+        if let Some(ref b) = config.base_url {
+            provider_builder = provider_builder.with_base_url(b.clone());
+        }
+        Arc::new(provider_builder)
+    };
+
+    if let Some(fb_name) = fallback_model_name {
+        if !fb_name.trim().is_empty() && fb_name != config.model {
+            if let Some(fb_provider) = base_provider.with_model(fb_name) {
+                let fp = Arc::new(FailoverProvider::new(base_provider, fb_provider, fb_name));
+                return (fp.clone(), Some(fp));
+            }
+        }
+    }
+
+    (base_provider, None)
+}
+
+fn confirm_shell_execution(
+    cmd: &str,
+    shell_always_allow: &mut bool,
+    theme: &ThemePalette,
+) -> bool {
+    if *shell_always_allow {
+        return true;
+    }
+    if !io::stdin().is_terminal() {
+        return false;
+    }
+    print!(
+        "{}│{}  {}Allow `{}`?{} [{}y{}]es / [{}n{}]o / [{}a{}]lways: ",
+        theme.border_accent,
+        theme.reset,
+        theme.warning,
+        cmd,
+        theme.reset,
+        theme.success,
+        theme.reset,
+        theme.error,
+        theme.reset,
+        theme.info,
+        theme.reset
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    match answer.trim().to_lowercase().as_str() {
+        "y" | "yes" => true,
+        "a" | "always" => {
+            *shell_always_allow = true;
+            true
+        }
+        _ => false,
+    }
+}
 
 pub type Theme = ThemePalette;
 
@@ -141,6 +166,18 @@ struct Cli {
     /// Expand tool execution output (show full stdout/stderr instead of collapsed background)
     #[arg(long, alias = "verbose")]
     expand: bool,
+
+    /// Expose extra developer/inspection tools (REA binary inspection & skill synthesis) in prompts
+    #[arg(long)]
+    dev_tools: bool,
+
+    /// Run a single non-interactive turn and exit (also reads piped stdin if present)
+    #[arg(short = 'p', long)]
+    print: bool,
+
+    /// Optional one-shot prompt (e.g. `nexus "explain this error"` or `git diff | nexus "review"`)
+    #[arg(value_name = "PROMPT")]
+    prompt: Vec<String>,
 }
 
 #[cfg(windows)]
@@ -545,30 +582,59 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let is_one_shot = !cli.prompt.is_empty() || cli.print;
+    let mut one_shot_prompt: Option<String> = if is_one_shot {
+        let mut combined = String::new();
+        if !io::stdin().is_terminal() {
+            let mut stdin_buf = String::new();
+            let _ = io::stdin().read_to_string(&mut stdin_buf);
+            if !stdin_buf.trim().is_empty() {
+                combined.push_str("<stdin>\n");
+                combined.push_str(stdin_buf.trim_end());
+                combined.push_str("\n</stdin>\n\n");
+            }
+        }
+        let arg_prompt = cli.prompt.join(" ");
+        combined.push_str(arg_prompt.trim());
+        if combined.trim().is_empty() {
+            eprintln!("Usage: nexus \"<prompt>\" or pipe input: `git diff | nexus -p \"review\"`");
+            std::process::exit(1);
+        }
+        Some(combined)
+    } else {
+        None
+    };
+
     // Determine session ID (via -r <hash>, -c latest, or new session)
     let mut resumed_from_history = false;
     let mut session = if let Some(ref id) = cli.resume {
         match session_store.load_session(id) {
             Ok(s) => {
-                println!("\x1b[1;32m[Session]\x1b[0m Resumed session: #{} ('{}')", s.id, s.title);
+                if !is_one_shot {
+                    println!("\x1b[1;32m[Session]\x1b[0m Resumed session: #{} ('{}')", s.id, s.title);
+                }
                 resumed_from_history = true;
                 s
             }
             Err(e) => {
-                eprintln!(
-                    "\x1b[1;31m[Session]\x1b[0m Could not resume session '{}': {}.\n  \
-                     Tip: Run `/sessions` inside Nexus to see hashes stored in `{}`. Starting new session.",
-                    id,
-                    e,
-                    workspace_dir.display()
-                );
+                if !is_one_shot {
+                    eprintln!(
+                        "\x1b[1;31m[Session]\x1b[0m Could not resume session '{}': {}.\n  \
+                         Tip: Run `/sessions` inside Nexus to see hashes stored in `{}`. Starting new session.",
+                        id,
+                        e,
+                        workspace_dir.display()
+                    );
+                }
                 session_store.create_session("Nexus CLI Session")?
             }
         }
     } else if cli.continue_session {
         match session_store.load_latest_session() {
             Ok(s) => {
-                println!("\x1b[1;32m[Session]\x1b[0m Continued latest session: #{} ('{}')", s.id, s.title);
+                if !is_one_shot {
+                    println!("\x1b[1;32m[Session]\x1b[0m Continued latest session: #{} ('{}')", s.id, s.title);
+                }
                 resumed_from_history = true;
                 s
             }
@@ -580,15 +646,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize security sandbox
     let sandbox = Sandbox::new(&workspace_dir, cli.dangerously_skip_permissions)?;
-    let mut tool_manager_builder =
-        ToolManager::new(sandbox.clone()).with_memory_store(memory_store.clone(), &session.id);
+    let mut lsp_client_handle: Option<Arc<tokio::sync::Mutex<nexus_lsp::LspClient>>> = None;
 
-    // Auto-connect rust-analyzer if a Rust workspace exists
-    if workspace_dir.join("Cargo.toml").exists() {
+    // Auto-connect rust-analyzer if a Rust workspace exists (interactive mode)
+    if !is_one_shot && workspace_dir.join("Cargo.toml").exists() {
         if let Ok(client) = nexus_lsp::LspClient::start("rust-analyzer", &workspace_dir).await {
             println!("\x1b[1;32m[LSP]\x1b[0m Connected to native language server");
-            tool_manager_builder =
-                tool_manager_builder.with_lsp_client(Arc::new(tokio::sync::Mutex::new(client)));
+            lsp_client_handle = Some(Arc::new(tokio::sync::Mutex::new(client)));
         }
     }
 
@@ -634,18 +698,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let plugins = PluginManager::load_all(&workspace_dir).unwrap_or_default();
 
     let git_branch = GitSnapshotManager::current_branch(&workspace_dir);
-    TuiRenderer::render_banner(
-        &config,
-        &workspace_dir,
-        git_branch.as_deref(),
-        get_process_memory_kb(),
-        ReaBridge::is_available(),
-        plugins.len(),
-        &theme,
-    );
+    if !is_one_shot {
+        TuiRenderer::render_banner(
+            &config,
+            &workspace_dir,
+            git_branch.as_deref(),
+            get_process_memory_kb(),
+            ReaBridge::is_available(),
+            plugins.len(),
+            &theme,
+        );
 
-    if resumed_from_history {
-        TuiRenderer::render_session_replay(&session, 8, &theme);
+        if resumed_from_history {
+            TuiRenderer::render_session_replay(&session, 8, &theme);
+        }
     }
 
     let gemini_env_key = std::env::var("GEMINI_API_KEY").ok().filter(|k| !k.trim().is_empty());
@@ -657,30 +723,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         config.api_key.clone()
     };
 
-    let is_gemini = final_key.starts_with("AIzaSy")
-        || final_key.starts_with("AQ.")
-        || config.model.contains("gemini")
-        || config.base_url.as_deref().unwrap_or("").contains("googleapis.com");
-
-    let base_provider: Arc<dyn LlmProvider> = if is_gemini {
-        let model_target = if config.model == "claude-3-7-sonnet-20250219" {
-            "gemini-2.5-flash".to_string()
-        } else {
-            config.model.clone()
-        };
-        let mut gemini_builder = GeminiProvider::new(final_key, Some(model_target));
-        if let Some(ref b) = config.base_url {
-            gemini_builder = gemini_builder.with_base_url(b.clone());
-        }
-        Arc::new(gemini_builder)
-    } else {
-        let mut provider_builder = AnthropicProvider::new(final_key, Some(config.model.clone()));
-        if let Some(ref b) = config.base_url {
-            provider_builder = provider_builder.with_base_url(b.clone());
-        }
-        Arc::new(provider_builder)
-    };
-
     let fallback_model_name = cli
         .fallback_model
         .clone()
@@ -688,24 +730,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| config.fallback_model.clone())
         .filter(|fb| !fb.trim().is_empty() && fb != &config.model);
 
-    let mut failover_handle: Option<Arc<FailoverProvider>> = None;
-    let provider: Arc<dyn LlmProvider> = if let Some(ref fb_name) = fallback_model_name {
-        if let Some(fb_provider) = base_provider.with_model(fb_name) {
-            let fp = Arc::new(FailoverProvider::new(base_provider.clone(), fb_provider, fb_name));
-            failover_handle = Some(fp.clone());
-            fp
-        } else {
-            base_provider.clone()
+    let (mut provider, mut failover_handle) =
+        build_provider_bundle(&config, &final_key, fallback_model_name.as_deref());
+
+    let build_tool_manager = |prov: Arc<dyn LlmProvider>, sess_id: &str| {
+        let mut b = ToolManager::new(sandbox.clone())
+            .with_memory_store(memory_store.clone(), sess_id)
+            .with_provider(prov);
+        if let Some(ref lsp) = lsp_client_handle {
+            b = b.with_lsp_client(lsp.clone());
         }
-    } else {
-        base_provider.clone()
+        Arc::new(b)
     };
-
-    let mut v2_wal = CircularWal::new(nexus_dir.join("engine.wal"), 1000);
-    let mut wal_frames_count = v2_wal.recover().await.map(|r| r.len()).unwrap_or(0);
-
-    let tool_manager = Arc::new(tool_manager_builder.with_provider(provider.clone()));
-    let tool_defs = ToolManager::tool_definitions();
+    let mut tool_manager = build_tool_manager(provider.clone(), &session.id);
+    let tool_defs = ToolManager::tool_definitions_with_options(cli.dev_tools);
 
     // Load architecture invariants from AGENTS.md (or default standards)
     let invariants = GStackEngine::load_invariants(&workspace_dir);
@@ -748,6 +786,8 @@ Your workspace is at: {}.
     let context_budget = ContextBudget::default();
     let mut pending_interrupted_output: Option<String> = None;
     let mut expand_tool_output: bool = cli.expand;
+    let mut shell_always_allow: bool = cli.dangerously_skip_permissions || cli.autonomous;
+    let mut undo_stack: Vec<(TurnSnapshot, Vec<String>)> = Vec::new();
     let plugin_cmd_names: Vec<String> = plugins
         .iter()
         .flat_map(|p| p.commands.iter().map(|c| c.name.clone()))
@@ -760,47 +800,51 @@ Your workspace is at: {}.
         .collect();
 
     loop {
-        // Non-blocking check for hotloaded skill notifications
-        while let Ok(change) = skill_rx.try_recv() {
-            println!(
-                "\x1b[1;36m[Hotload Watcher]\x1b[0m Skill filesystem change detected: {:?}",
-                change
-            );
-        }
-
-        let cur_tokens = MacroCompactor::estimate_history_tokens(&session.messages);
-        let short_pill = if cur_tokens > 0 {
-            Some(context_budget.format_short_pill(cur_tokens))
+        let mut input = if let Some(prompt_text) = one_shot_prompt.take() {
+            prompt_text
         } else {
-            None
-        };
-
-        session.messages.shrink_to_fit();
-        memory_store.shrink();
-        trim_working_set();
-        TuiRenderer::render_prompt(
-            &workspace_dir,
-            git_branch.as_deref(),
-            Some(&session.id),
-            get_process_memory_kb(),
-            short_pill.as_deref(),
-            expand_tool_output,
-            &theme,
-        );
-        io::stdout().flush()?;
-
-        let mut input = match read_prompt_line(
-            &workspace_dir,
-            &command_history,
-            &plugin_cmd_names,
-            &mut expand_tool_output,
-            &theme,
-        )? {
-            PromptOutcome::Eof => {
-                println!("Goodbye!");
-                break;
+            // Non-blocking check for hotloaded skill notifications
+            while let Ok(change) = skill_rx.try_recv() {
+                println!(
+                    "\x1b[1;36m[Hotload Watcher]\x1b[0m Skill filesystem change detected: {:?}",
+                    change
+                );
             }
-            PromptOutcome::Line(line) => line,
+
+            let cur_tokens = MacroCompactor::estimate_history_tokens(&session.messages);
+            let short_pill = if cur_tokens > 0 {
+                Some(context_budget.format_short_pill(cur_tokens))
+            } else {
+                None
+            };
+
+            session.messages.shrink_to_fit();
+            memory_store.shrink();
+            trim_working_set();
+            TuiRenderer::render_prompt(
+                &workspace_dir,
+                git_branch.as_deref(),
+                Some(&session.id),
+                get_process_memory_kb(),
+                short_pill.as_deref(),
+                expand_tool_output,
+                &theme,
+            );
+            io::stdout().flush()?;
+
+            match read_prompt_line(
+                &workspace_dir,
+                &command_history,
+                &plugin_cmd_names,
+                &mut expand_tool_output,
+                &theme,
+            )? {
+                PromptOutcome::Eof => {
+                    println!("Goodbye!");
+                    break;
+                }
+                PromptOutcome::Line(line) => line,
+            }
         };
 
         // Record non-empty input into Up/Down arrow prompt history
@@ -879,41 +923,24 @@ Your workspace is at: {}.
             continue;
         }
 
-        // Handle slash commands
+        // Handle slash commands (skip in one-shot mode unless interactive)
         if trimmed == "/help" {
-            println!("\x1b[1;33mAvailable Commands:\x1b[0m");
-            println!("  !<command>              - Execute shell command directly in workspace (zero API tokens)");
-            println!("  /expand (or Ctrl+O)     - Toggle collapsed vs expanded tool execution output");
-            println!("  /doctor                 - Run compiler diagnostic check and trigger targeted repair");
-            println!("  /compact [focus]        - Compact session turns into structured summary (<context_summary>)");
-            println!("  /context                - Show context window usage, capacity, and auto-compact threshold");
-            println!("  /continue               - Resume interrupted generation using <interrupted-output> fence");
-            println!("  /theme [name]           - Switch visual palette (claude, cyberpunk, tokyo, amber, nordic, light, plain)");
-            println!("  /tokens                 - Show real-time prompt cache hit rate and token efficiency metrics");
-            println!("  /setup                  - Reconfigure color mode, display mode, provider, and model");
-            println!("  /status                 - Show real-time process memory, SQLite cache, and diagnostics");
-            println!("  /ceo                    - Run CEO review (challenge assumptions, evaluate 10-star product & scope)");
-            println!("  /eng                    - Run Engineering architecture review (invariants, data flow, failure modes)");
-            println!(
-                "  /qa                     - Run automated QA loop (check, test, fix, re-verify)"
-            );
-            println!("  /loop [goal]            - Run autonomous execution loop (Plan-Act-Verify) until goal is 100% met");
-            println!("  /pav [goal]             - Execute Nexus 2.0 structured PAV Orchestrator + WAL gate");
-            println!("  /ship                   - Run pre-landing ship verification (clean tree, clippy, test gate)");
-            println!("  /merge [branch]         - Merge a preserved subagent branch into current working branch");
-            println!("  /agents                 - List registered subagent roster (scout, planner, reviewer, worker)");
-            println!("  /skills                 - List all loaded permanent and staged skills");
-            println!("  /promote <name>         - Promote a staged skill to permanent storage");
-            println!("  /discard <name>         - Discard a staged skill from sandbox quarantine");
-            println!("  /sessions               - List recent sessions with short 7-char hashes and turn counts");
-            println!("  /resume <hash>          - Switch active conversation to another session by hash");
-            println!("  /recall <query>         - Search past sessions and distilled memory cards");
-            println!("  /remember <topic>: <msg>- Save a distilled insight into long-term memory");
-            println!("  /bench-memory           - Benchmark memory search throughput and microsecond latency");
-            println!("  /benchmark              - Run local air-gapped industry benchmark battery");
-            println!("  /rea <path>             - Inspect a native binary via REA CLI");
-            println!("  /plugins                - List active plugins and registered plugin slash commands");
+            println!("\x1b[1;33mEveryday Commands:\x1b[0m");
+            println!("  !<command>              - Run shell command directly in workspace (zero API tokens)");
+            println!("  /clear                  - Start a clean new conversation session");
+            println!("  /undo                   - Revert workspace to before the last AI editing turn");
+            println!("  /model [name]           - Show or switch the active AI model mid-session");
+            println!("  /sessions               - List recent sessions with 7-char hashes");
+            println!("  /resume <hash>          - Switch to a previous session and replay recent turns");
+            println!("  /compact [focus]        - Compact history into a concise summary");
+            println!("  /status                 - Unified RAM, token/cache, context budget & failover status");
+            println!("  /loop [goal]            - Run autonomous Plan-Act-Verify execution loop");
+            println!("  /expand (or Ctrl+O)     - Toggle collapsed background vs full tool output");
             println!("  exit                    - Exit Nexus");
+            println!(
+                "\n{}More:{} /doctor · /qa · /recall <query> · /theme [name] · /setup",
+                theme.text_dim, theme.reset
+            );
 
             if !plugins.is_empty() {
                 println!("\n\x1b[1;32mRegistered Plugin Slash Commands:\x1b[0m");
@@ -925,6 +952,75 @@ Your workspace is at: {}.
                         );
                     }
                 }
+            }
+            continue;
+        }
+
+        if trimmed == "/clear" || trimmed == "/new" {
+            session = session_store.create_session("Nexus CLI Session")?;
+            command_history.clear();
+            session_tokens = nexus_core::events::TokenUsage::default();
+            undo_stack.clear();
+            pending_interrupted_output = None;
+            tool_manager = build_tool_manager(provider.clone(), &session.id);
+            println!(
+                "{}✓ Started fresh conversation session #{} ('{}'){}",
+                theme.success, session.id, session.title, theme.reset
+            );
+            continue;
+        }
+
+        if trimmed == "/model" || trimmed.starts_with("/model ") {
+            let arg = trimmed.strip_prefix("/model").unwrap_or("").trim();
+            if arg.is_empty() {
+                println!(
+                    "{}Active Model:{} {}  ·  {}Fallback:{} {}",
+                    theme.text_dim,
+                    theme.reset,
+                    config.model,
+                    theme.text_dim,
+                    theme.reset,
+                    fallback_model_name.as_deref().unwrap_or("None")
+                );
+                println!(
+                    "{}Switch mid-session with:{} /model <model-name>",
+                    theme.text_dim, theme.reset
+                );
+            } else {
+                config.model = arg.to_string();
+                let (new_prov, new_fh) =
+                    build_provider_bundle(&config, &final_key, fallback_model_name.as_deref());
+                provider = new_prov;
+                failover_handle = new_fh;
+                tool_manager = build_tool_manager(provider.clone(), &session.id);
+                println!(
+                    "{}✓ Switched active model to {}{}{}",
+                    theme.success, theme.bold, config.model, theme.reset
+                );
+            }
+            continue;
+        }
+
+        if trimmed == "/undo" {
+            if let Some((snap, created_files)) = undo_stack.pop() {
+                match GitSnapshotManager::restore_turn_snapshot(&workspace_dir, &snap, &created_files)
+                {
+                    Ok(()) => {
+                        let short_sha = &snap.commit_or_stash_sha[..8.min(snap.commit_or_stash_sha.len())];
+                        println!(
+                            "{}✓ Reverted workspace to pre-turn snapshot #{} (turn: {}){}",
+                            theme.success, short_sha, snap.turn_id, theme.reset
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("{}Failed to revert snapshot: {}{}", theme.error, err, theme.reset);
+                    }
+                }
+            } else {
+                println!(
+                    "{}Nothing to undo in this session yet.{}",
+                    theme.text_dim, theme.reset
+                );
             }
             continue;
         }
@@ -988,8 +1084,10 @@ Your workspace is at: {}.
             } else {
                 "Unknown".to_string()
             };
+            let cur_tokens = MacroCompactor::estimate_history_tokens(&session.messages);
+            let ctx_pct = context_budget.usage_percentage(cur_tokens);
             println!(
-                "{}--- Nexus Process Diagnostics ---{}",
+                "{}--- Nexus Diagnostics & Telemetry ---{}",
                 theme.brand_primary, theme.reset
             );
             println!("  Heap Memory (Anon): {}", mem_str);
@@ -1013,11 +1111,11 @@ Your workspace is at: {}.
                     println!("  Total Process RSS:  {}", total_rss);
                 }
             }
-            println!("  Session ID:         {}", session.id);
+            println!("  Session:            #{} ('{}')", session.id, session.title);
             println!("  Model:              {}", config.model);
             if let Some(ref fp) = failover_handle {
                 println!(
-                    "  Failover Router:    {} (failovers triggered: {})",
+                    "  Failover Router:    {} (failovers: {})",
                     fp.fallback_model(),
                     fp.failover_count()
                 );
@@ -1025,14 +1123,19 @@ Your workspace is at: {}.
                 println!("  Failover Router:    Disabled (pass --fallback-model <model> to enable)");
             }
             println!(
-                "  Circular WAL (v2):  {} CRC32 frame(s) (.nexus/engine.wal)",
-                wal_frames_count
+                "  Context Budget:     {} / {} tokens ({:.1}%)",
+                cur_tokens, context_budget.window_capacity, ctx_pct
             );
-            println!("  Theme:              {} ({:?})", theme.name, config.color_mode);
-            println!("  Display Mode:       {:?}", config.display_mode);
-            println!("  SQLite Cache:       256 KB");
             println!(
-                "{}---------------------------------{}",
+                "  Session Tokens:     {} in / {} out ({:.0}% cached)",
+                session_tokens.input_tokens,
+                session_tokens.output_tokens,
+                session_tokens.cache_hit_rate()
+            );
+            println!("  Undo Snapshots:     {}", undo_stack.len());
+            println!("  Theme & Mode:       {} ({:?})", theme.name, config.display_mode);
+            println!(
+                "{}-------------------------------------{}",
                 theme.brand_primary, theme.reset
             );
             continue;
@@ -1370,68 +1473,6 @@ Your workspace is at: {}.
             continue;
         }
 
-        if trimmed == "/pav" || trimmed.starts_with("/pav ") {
-            let goal = trimmed.strip_prefix("/pav").unwrap_or("").trim();
-            let goal = if goal.is_empty() {
-                "Verify workspace build & health"
-            } else {
-                goal
-            };
-            println!(
-                "{}╭─ ⟡ Nexus 2.0 PAV Orchestrator ──────────────────────────{}",
-                theme.border_accent, theme.reset
-            );
-            println!("{}│{} Goal: {}", theme.border_accent, theme.reset, goal);
-
-            let primary_v2: Arc<dyn ModelClient> = Arc::new(CliV2ModelClient {
-                provider: base_provider.clone(),
-            });
-            let v2_router: Arc<dyn ModelClient> = if let Some(ref fb_name) = fallback_model_name {
-                if let Some(fb_p) = base_provider.with_model(fb_name) {
-                    let fb_v2: Arc<dyn ModelClient> = Arc::new(CliV2ModelClient { provider: fb_p });
-                    Arc::new(DualModelRouter::new(primary_v2, fb_v2))
-                } else {
-                    primary_v2
-                }
-            } else {
-                primary_v2
-            };
-
-            let pav_wal = CircularWal::new(nexus_dir.join("pav.wal"), 256);
-            let mut orchestrator = PavOrchestrator::new(
-                v2_router,
-                V2Actor::new(V2Sandbox::new(&workspace_dir)),
-                pav_wal,
-                3,
-            );
-            match orchestrator.execute_task(goal).await {
-                Ok(res) => {
-                    println!(
-                        "{}│{} {}✓{} {} (iterations: {}, task: {}){}",
-                        theme.border_accent,
-                        theme.reset,
-                        theme.success,
-                        theme.reset,
-                        res.summary,
-                        res.iterations,
-                        &res.task_id[..8.min(res.task_id.len())],
-                        theme.reset
-                    );
-                }
-                Err(err) => {
-                    println!(
-                        "{}│{} {}✗{} PAV Error: {}{}",
-                        theme.border_accent, theme.reset, theme.error, theme.reset, err, theme.reset
-                    );
-                }
-            }
-            println!(
-                "{}╰─────────────────────────────────────────────────────────{}",
-                theme.border_accent, theme.reset
-            );
-            continue;
-        }
-
         if trimmed == "/benchmark" || trimmed == "/bench" {
             println!("\x1b[1;36m[Benchmark Runner]\x1b[0m Executing local air-gapped industry benchmark battery...");
             let py_cmd = if cfg!(windows) { "python" } else { "python3" };
@@ -1747,13 +1788,6 @@ Your workspace is at: {}.
             }
             turn_counter += 1;
             let turn_id = format!("{}-turn-{}", session.id, turn_counter);
-            if v2_wal
-                .append_frame(1, format!("turn:{}:{}", session.id, turn_counter).as_bytes())
-                .await
-                .is_ok()
-            {
-                wal_frames_count += 1;
-            }
 
             let (tx, mut rx) = mpsc::channel(64);
             let provider_clone = provider.clone();
@@ -1771,14 +1805,19 @@ Your workspace is at: {}.
 
             let mut current_turn_text = String::new();
             let mut ai_prefix_printed = false;
-            let mut thinking_active = true;
+            let mut thinking_active = !is_one_shot;
             let mut in_thinking_tag = false;
+            let mut md_renderer = StreamingMarkdownRenderer::new(
+                io::stdout().is_terminal() && config.display_mode != DisplayMode::Minimal,
+            );
             let mut spinner_interval = tokio::time::interval(std::time::Duration::from_millis(90));
             let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let mut frame_idx = 0;
 
-            print!("{}⟡ Nexus is thinking...{}", theme.brand_secondary, theme.reset);
-            let _ = io::stdout().flush();
+            if thinking_active {
+                print!("{}⟡ Nexus is thinking...{}", theme.brand_secondary, theme.reset);
+                let _ = io::stdout().flush();
+            }
 
             let mut interrupted_by_user = false;
             loop {
@@ -1819,11 +1858,12 @@ Your workspace is at: {}.
                                                 print!("{}{}", parts[0], theme.reset);
                                                 println!("\n{}╰───────────────────────────────────────────────────{}", theme.border_accent, theme.reset);
                                                 if parts.len() > 1 && !parts[1].trim().is_empty() {
-                                                    TuiRenderer::render_ai_prefix(&theme);
-                                                    ai_prefix_printed = true;
-                                                    print!("{}", parts[1]);
+                                                    if !is_one_shot && !ai_prefix_printed {
+                                                        TuiRenderer::render_ai_prefix(&theme);
+                                                        ai_prefix_printed = true;
+                                                    }
+                                                    md_renderer.push_chunk(parts[1], &theme)?;
                                                 }
-                                                let _ = io::stdout().flush();
                                                 current_turn_text.push_str(&chunk);
                                                 continue;
                                             } else {
@@ -1834,12 +1874,11 @@ Your workspace is at: {}.
                                             }
                                         }
 
-                                        if !ai_prefix_printed {
+                                        if !is_one_shot && !ai_prefix_printed {
                                             TuiRenderer::render_ai_prefix(&theme);
                                             ai_prefix_printed = true;
                                         }
-                                        print!("{}", chunk);
-                                        io::stdout().flush()?;
+                                        md_renderer.push_chunk(&chunk, &theme)?;
                                         current_turn_text.push_str(&chunk);
                                     }
                                     NexusEvent::ToolCallStarted(ref call) => {
@@ -1848,7 +1887,10 @@ Your workspace is at: {}.
                                             print!("\r\x1b[2K");
                                             let _ = io::stdout().flush();
                                         }
-                                        TuiRenderer::render_tool_call_start(&call.name, &call.arguments, &theme);
+                                        let _ = md_renderer.finish(&theme);
+                                        if !is_one_shot {
+                                            TuiRenderer::render_tool_call_start(&call.name, &call.arguments, &theme);
+                                        }
                                     }
                                     NexusEvent::TokenUsageRecorded(usage) => {
                                         session_tokens.input_tokens += usage.input_tokens;
@@ -1875,6 +1917,7 @@ Your workspace is at: {}.
                     }
                 }
             }
+            let _ = md_renderer.finish(&theme);
             println!();
 
             if interrupted_by_user {
@@ -1914,54 +1957,53 @@ Your workspace is at: {}.
 
             // Execute tools if requested
             if let Some(calls) = &assistant_msg.tool_calls {
-                // Compass: 1 git snapshot per agent turn before executing modifying tools
-                if let Ok(Some(snapshot)) =
-                    GitSnapshotManager::create_turn_snapshot(&workspace_dir, &turn_id)
-                {
-                    println!(
-                        "{}╭─ ⟡ Git Snapshot ──────────────────────────────{}\n{}│{} Ref: {} (dirty worktree: {})\n{}╰───────────────────────────────────────────────────{}",
-                        theme.border,
-                        theme.reset,
-                        theme.border,
-                        theme.reset,
-                        &snapshot.commit_or_stash_sha[..8.min(snapshot.commit_or_stash_sha.len())],
-                        snapshot.had_uncommitted_changes,
-                        theme.border,
-                        theme.reset
-                    );
-                }
+                // Silent safety snapshot for /undo rollback (no noisy 3-line box printed)
+                let turn_snapshot = GitSnapshotManager::create_turn_snapshot(&workspace_dir, &turn_id)
+                    .ok()
+                    .flatten();
+                let mut turn_created_files: Vec<String> = Vec::new();
 
                 let mut results = Vec::new();
                 for call in calls {
                     total_steps += 1;
                     let tool_start = std::time::Instant::now();
-                    let result = tool_manager.execute(call).await;
+                    let result = if call.name == "run_command" {
+                        let cmd = call
+                            .arguments
+                            .get("command")
+                            .or_else(|| call.arguments.get("CommandLine"))
+                            .or_else(|| call.arguments.get("cmd"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if confirm_shell_execution(cmd, &mut shell_always_allow, &theme) {
+                            tool_manager.execute(call).await
+                        } else {
+                            let reason = if !io::stdin().is_terminal() {
+                                "Error: Interactive permission required for shell execution. Re-run with --dangerously-skip-permissions if you want non-interactive command execution."
+                            } else {
+                                "Error: Command execution declined by user."
+                            };
+                            ToolResult {
+                                call_id: call.id.clone(),
+                                output: reason.to_string(),
+                                is_error: true,
+                            }
+                        }
+                    } else {
+                        tool_manager.execute(call).await
+                    };
                     let elapsed = tool_start.elapsed();
 
-                    TuiRenderer::render_tool_result(
-                        &call.name,
-                        &call.arguments,
-                        &result.output,
-                        !result.is_error,
-                        Some(elapsed),
-                        expand_tool_output,
-                        &theme,
-                    );
-                    if v2_wal
-                        .append_frame(
-                            2,
-                            format!(
-                                "tool:{}:{}:{}ms",
-                                call.name,
-                                if result.is_error { "err" } else { "ok" },
-                                elapsed.as_millis()
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        wal_frames_count += 1;
+                    if !is_one_shot {
+                        TuiRenderer::render_tool_result(
+                            &call.name,
+                            &call.arguments,
+                            &result.output,
+                            !result.is_error,
+                            Some(elapsed),
+                            expand_tool_output,
+                            &theme,
+                        );
                     }
 
                     if !result.is_error {
@@ -1970,6 +2012,9 @@ Your workspace is at: {}.
                             "write_file" => {
                                 if let Some(p) = call.arguments.get("Path").or_else(|| call.arguments.get("path")).and_then(|v| v.as_str()) {
                                     let p_str = p.to_string();
+                                    if !turn_created_files.contains(&p_str) {
+                                        turn_created_files.push(p_str.clone());
+                                    }
                                     if !files_created.contains(&p_str) && !files_modified.contains(&p_str) {
                                         files_created.push(p_str);
                                     }
@@ -1984,7 +2029,13 @@ Your workspace is at: {}.
                                 }
                             }
                             "run_command" => {
-                                if let Some(c) = call.arguments.get("CommandLine").or_else(|| call.arguments.get("cmd")).and_then(|v| v.as_str()) {
+                                if let Some(c) = call
+                                    .arguments
+                                    .get("command")
+                                    .or_else(|| call.arguments.get("CommandLine"))
+                                    .or_else(|| call.arguments.get("cmd"))
+                                    .and_then(|v| v.as_str())
+                                {
                                     commands_run.push(c.to_string());
                                 }
                             }
@@ -1994,6 +2045,10 @@ Your workspace is at: {}.
                         consecutive_failures.push(format!("{}:{}", call.name, call.arguments));
                     }
                     results.push(result);
+                }
+
+                if let Some(snap) = turn_snapshot {
+                    undo_stack.push((snap, turn_created_files));
                 }
 
                 // Circuit breaker check for repeated identical tool failures
@@ -2048,28 +2103,8 @@ Your workspace is at: {}.
             }
         }
 
-        if v2_wal
-            .append_frame(
-                4,
-                format!(
-                    "done:{}:steps={}:tokens={}",
-                    session.id,
-                    total_steps,
-                    last_turn_usage
-                        .as_ref()
-                        .map(|u| u.input_tokens + u.output_tokens)
-                        .unwrap_or(0)
-                )
-                .as_bytes(),
-            )
-            .await
-            .is_ok()
-        {
-            wal_frames_count += 1;
-        }
-        if wal_frames_count > 1000 {
-            let _ = BackgroundCompactor::auto_compact_if_needed(&mut v2_wal).await;
-            wal_frames_count = v2_wal.recover().await.map(|r| r.len()).unwrap_or(wal_frames_count);
+        if is_one_shot {
+            break;
         }
 
         if total_steps > 0 {
